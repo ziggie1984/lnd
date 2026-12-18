@@ -13,17 +13,21 @@ import (
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/bolt12"
 	"github.com/lightningnetwork/lnd/fn/v2"
+	"github.com/lightningnetwork/lnd/invoices"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
 	"github.com/lightningnetwork/lnd/lntest"
 	"github.com/lightningnetwork/lnd/lntest/node"
+	"github.com/lightningnetwork/lnd/lntest/wait"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/onionmessage"
 	"github.com/lightningnetwork/lnd/record"
 	"github.com/lightningnetwork/lnd/routing/route"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // testCreateOffer checks that CreateOffer returns a decodable offer issued
@@ -481,10 +485,35 @@ func testBolt12CancelHeldSet(ht *lntest.HarnessTest) {
 	}()
 	ht.AssertNumActiveHtlcs(alice, 1)
 
-	invoices := alice.RPC.ListInvoices(&lnrpc.ListInvoiceRequest{})
-	require.Empty(ht, invoices.Invoices)
+	list := alice.RPC.ListInvoices(&lnrpc.ListInvoiceRequest{})
+	require.Empty(ht, list.Invoices)
 
-	alice.RPC.CancelInvoice(m.hash[:])
+	// The commitment can show the HTLC before the registry holds the
+	// set. Only a missing invoice means the cancel had no effect.
+	// CancelInvoice returns ErrInvoiceNotFound as a plain Go error,
+	// which gRPC maps to Unknown.
+	ctx, cancel := context.WithTimeout(ht.Context(), lntest.DefaultTimeout)
+	defer cancel()
+
+	req := &invoicesrpc.CancelInvoiceMsg{PaymentHash: m.hash[:]}
+	notFound := status.Error(
+		codes.Unknown, invoices.ErrInvoiceNotFound.Error(),
+	)
+	for {
+		_, err := alice.RPC.Invoice.CancelInvoice(ctx, req)
+		if !errors.Is(err, notFound) {
+			require.NoError(ht, err, "cancel of the held set")
+			break
+		}
+
+		select {
+		case <-ctx.Done():
+			ht.Fatalf("waiting for held set: %v (last error: %v)",
+				ctx.Err(), err)
+
+		case <-time.After(wait.PollInterval):
+		}
+	}
 
 	select {
 	case attempt := <-bobResult:
